@@ -1,10 +1,10 @@
 # 1. Standard Library
 import json
 import shutil
-
+from qdrant_client.http import models
 import time
 from pathlib import Path
-from sqlalchemy import func
+from sqlalchemy import func  
 import os
 from supabase import create_client, Client
 # 2. Third-party Libraries
@@ -25,7 +25,8 @@ from slowapi.middleware import SlowAPIMiddleware
 # 4. Models
 from app.models import db_models
 from app.models.schemas import ChatRequest, ChatResponse, UploadResponse, SourceSchema
-
+from qdrant_client.http import models as qdrant_models
+from app.services.vector_store import get_collection_name, get_qdrant_client
 # 5. Authentication & Configuration
 from app.core.auth import require_auth
 from app.core.config import settings
@@ -33,7 +34,7 @@ from app.core.config import settings
 # 6. Services
 from app.services.pdf_loader import load_and_split_pdf
 from app.services.vector_store import create_vector_store
-from app.services.rag import ask_question, stream_question
+from app.services.rag import stream_question
 
 
 load_dotenv()
@@ -45,6 +46,10 @@ if not supabase_url or not supabase_key:
     raise ValueError("Supabase environment variables are missing")
 
 supabase: Client = create_client(supabase_url, supabase_key)
+
+def signed_url(path: str, seconds: int) -> str:
+    result = supabase.storage.from_("documents").create_signed_url(path, seconds)
+    return result["signedURL"]
 
 app = FastAPI(title=settings.app_name)
 db_models.Base.metadata.create_all(bind=engine)
@@ -66,13 +71,15 @@ app.add_middleware(
 # Ensure upload directory exists
 UPLOAD_DIR = Path("data/uploads")
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+
+
  
 @app.get("/health")
 def health() -> dict[str, str]:
     return {"status": "ok", "environment": settings.environment}
 
 @app.post("/api/upload", response_model=UploadResponse)
-@limiter.limit("1/minute")
+@limiter.limit("2/minute")
 def upload_document(
     request: Request,  
     file: UploadFile = File(...),
@@ -99,11 +106,6 @@ def upload_document(
     if file_size > MAX_SIZE:
         raise HTTPException(status_code=400, detail="File is too large. Maximum allowed size is 10MB.")
         
-    if not file.filename or not file.filename.lower().endswith(".pdf"):
-        raise HTTPException(
-            status_code=400,
-            detail="Only PDF files are supported."
-        )
     safe_filename = f"{uuid.uuid4()}.pdf"
     file_path = UPLOAD_DIR / safe_filename
 
@@ -128,22 +130,57 @@ def upload_document(
             file_options={"content-type": "application/pdf", "upsert": "true"}
         )
         # 2. Get the public link
-        file_url = supabase.storage.from_("documents").get_public_url(supabase_path)
+        file_url = signed_url(supabase_path, 60 * 60 * 24 * 7)
     except Exception as e:
         print("Supabase upload error:", e)
-        file_url = ""
+        file_path.unlink(missing_ok=True)
+        raise HTTPException(
+            status_code=502,
+            detail="Could not store file"
+        ) from e
         
     print(f"⏱️ [2] Supabase upload done: {time.time() - start_time:.2f}s")
         
     try:
-        chunks = load_and_split_pdf(file_path, original_filename=file.filename)
+        chunks = load_and_split_pdf(
+            file_path,
+            original_filename=file.filename
+        )
+
         for chunk in chunks:
             chunk.metadata["file_url"] = file_url
-        print(f"⏱️ [3] PDF Parsing & Splitting done: {time.time() - start_time:.2f}s ({len(chunks)} chunks)") 
-        create_vector_store(chunks,user_id)
+            chunk.metadata["storage_path"] = supabase_path
+
+        create_vector_store(chunks, user_id)
+
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to process document: {str(e)}")
+        print("Processing failed:", e)
+        raise HTTPException(
+            status_code=500,
+            detail="Failed to process document"
+        ) from e
+
+    finally:
+        file_path.unlink(missing_ok=True)
+        
     
+    # NEW CODE: Save document info to Database
+    try:
+        from app.core.database import SessionLocal
+        db = SessionLocal()
+        
+        new_doc = db_models.Document(
+            user_id=user_id,
+            filename=file.filename,
+            file_url=file_url,
+            storage_path=supabase_path
+        )
+        db.add(new_doc)
+        db.commit()
+        db.close()
+    except Exception as e:
+        print("Failed to save document to DB:", e)
+        
     print(f"⏱️ [4] Qdrant Embedding & Upsert done: {time.time() - start_time:.2f}s")
     print("=" * 50)
 
@@ -152,35 +189,24 @@ def upload_document(
         chunks_created=len(chunks)
     )
 
-@app.post("/api/chat", response_model=ChatResponse)
-def chat(req: ChatRequest,auth_data = Depends(require_auth)) -> ChatResponse:
-    """
-    Takes a user question, retrieves context from the vector store, and generates an answer.
-    """
-    try:
-        result = ask_question(req.message)
-        
-        return ChatResponse(
-            answer=result["answer"],
-            sources=[SourceSchema(**src) for src in result["sources"]],
-            model=settings.primary_model
-        )
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-    
-    
 @app.post("/api/chat/stream")
-@limiter.limit("3/minute")
+@limiter.limit("5/minute")
 async def chat_stream(
-    request: Request,  # <-- YEH LINE ADD KAREIN
+    request: Request, 
     req: ChatRequest,
     auth_data = Depends(require_auth),
     db: Session = Depends(get_db)
 ):
     # FIX: Decode token to get user ID
-    token = auth_data.credentials
-    payload = jwt.decode(token, options={"verify_signature": False})
-    user_id = payload.get("sub", "unknown_user")
+    payload = auth_data.decoded
+
+    if not payload or not payload.get("sub"):
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid authentication token"
+        )
+
+    user_id = payload["sub"]
     
     # Save User Message
     user_msg = db_models.ChatMessage(user_id=user_id, role="user", session_id=req.session_id,content=req.message)
@@ -277,3 +303,109 @@ def get_chat_sessions(
     ).all()
 
     return [{"session_id": s.session_id, "title": s.content[:30] + "..."} for s in sessions]
+
+
+
+
+
+@app.get("/api/documents")
+def get_documents(
+    auth_data = Depends(require_auth),
+    db: Session = Depends(get_db)
+):
+    token = auth_data.credentials
+    payload = jwt.decode(token, options={"verify_signature": False})
+    user_id = payload.get("sub", "unknown_user")
+    
+    docs = db.query(db_models.Document).filter(db_models.Document.user_id == user_id).order_by(db_models.Document.created_at.desc()).all()
+    
+    return [
+    {
+        "id": d.id,
+        "filename": d.filename,
+        "file_url": signed_url(d.storage_path, 3600) if d.storage_path else ""
+    }
+    for d in docs
+    ]
+
+@app.delete("/api/documents/{doc_id}")
+def delete_document(
+    doc_id: int,
+    auth_data = Depends(require_auth),
+    db: Session = Depends(get_db)
+):
+    token = auth_data.credentials
+    payload = jwt.decode(token, options={"verify_signature": False})
+    user_id = payload.get("sub", "unknown_user")
+    
+    doc = db.query(db_models.Document).filter(
+        db_models.Document.id == doc_id,
+        db_models.Document.user_id == user_id
+    ).first()
+    
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document not found")
+        
+    # 1. Delete from Qdrant (AI Memory) - Strict Check
+    try:
+        client = get_qdrant_client()
+        collection_name = get_collection_name(user_id)
+        
+        client.delete(
+            collection_name=collection_name,
+            points_selector=qdrant_models.Filter(
+                must=[
+                    qdrant_models.FieldCondition(
+                        key="metadata.storage_path",
+                        match=qdrant_models.MatchValue(value=doc.storage_path),
+                ]
+            )
+        )
+        print(f"✅ Successfully deleted {doc.filename} from Qdrant.")
+    except Exception as e:
+        print(f"❌ Failed to delete from Qdrant: {e}")
+        raise HTTPException(
+            status_code=502,
+            detail="Delete failed"
+        ) from e
+    
+
+    # 2. Delete from Supabase Storage
+    if doc.storage_path:
+        try:
+            supabase.storage.from_("documents").remove([doc.storage_path])
+            print(f"✅ Successfully deleted {doc.filename} from Supabase Storage.")
+        except Exception as e:
+            print(f"❌ Failed to delete from Supabase Storage: {e}")
+
+    # 3. Delete from Postgres DB
+    db.delete(doc)
+    db.commit()
+    
+    return {"message": "Document deleted successfully"}
+
+
+
+
+@app.delete("/api/chat/sessions/{session_id}")
+def delete_chat_session(
+    session_id: str,
+    auth_data = Depends(require_auth),
+    db: Session = Depends(get_db)
+):
+    token = auth_data.credentials
+    payload = jwt.decode(token, options={"verify_signature": False})
+    user_id = payload.get("sub", "unknown_user")
+
+    # Us specific chat ke saare messages delete karein
+    deleted_count = db.query(db_models.ChatMessage).filter(
+        db_models.ChatMessage.user_id == user_id,
+        db_models.ChatMessage.session_id == session_id
+    ).delete()
+    
+    db.commit()
+
+    if deleted_count == 0:
+        raise HTTPException(status_code=404, detail="Chat session not found")
+        
+    return {"message": "Chat session deleted successfully"}

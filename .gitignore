@@ -18,5 +18,8 @@ dist/
 .vscode/
 .idea/
 
-# Data (baad me PDFs yahan aayenge)
+# Data 
 backend/data/
+
+# Tests
+backend/Tests/

@@ -24,7 +24,7 @@ class Settings(BaseSettings):
     qdrant_api_key: str = ""
     # Defaults updated to Groq for chat, Gemini for embeddings
     primary_model: str = "groq:openai/gpt-oss-120b"
-    embedding_model: str = "google_genai:gemini-embedding-001"
+    embedding_model: str = "openai:text-embedding-3-small"
 
     @cached_property
     def cors_origin_list(self) -> list[str]:

@@ -106,3 +106,37 @@ export async function streamMessage(
     }
   }
 }
+
+
+export interface DocumentInfo {
+  id: number;
+  filename: string;
+  file_url: string;
+}
+
+export async function fetchDocuments(token: string): Promise<DocumentInfo[]> {
+  const response = await fetch(`${API_URL}/api/documents`, {
+    headers: { "Authorization": `Bearer ${token}` },
+  });
+  if (!response.ok) throw new Error("Failed to fetch documents");
+  return response.json();
+}
+
+export async function deleteDocument(docId: number, token: string) {
+  const response = await fetch(`${API_URL}/api/documents/${docId}`, {
+    method: "DELETE",
+    headers: { "Authorization": `Bearer ${token}` },
+  });
+  if (!response.ok) throw new Error("Failed to delete document");
+  return response.json();
+}
+
+export async function deleteChatSession(sessionId: string, token: string) {
+  const response = await fetch(`${API_URL}/api/chat/sessions/${encodeURIComponent(sessionId)}`, {
+    method: "DELETE",
+    headers: { "Authorization": `Bearer ${token}` },
+  });
+
+  if (!response.ok) throw new Error("Failed to delete chat session");
+  return response.json();
+}

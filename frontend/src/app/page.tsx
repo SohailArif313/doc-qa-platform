@@ -2,15 +2,17 @@
 import dynamic from "next/dynamic";
 import "react-pdf/dist/Page/AnnotationLayer.css";
 import "react-pdf/dist/Page/TextLayer.css";
+import "katex/dist/katex.min.css";
+import remarkMath from "remark-math";
+import rehypeKatex from "rehype-katex";
 import { useState, useRef, useEffect } from "react";
-import { UploadCloud, Send, Bot, User, Loader2, FileText, Sparkles, Moon, Sun, Square, Plus, Menu, MessageSquare, X } from "lucide-react";
+import { UploadCloud, Send, Bot, User, Loader2, FileText, Sparkles, Moon, Sun, Square, Plus, Menu, MessageSquare, X, Trash2 } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { toast } from "sonner";
 import { UserButton, useAuth } from "@clerk/nextjs";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
-import { uploadPdf, streamMessage, fetchChatHistory, fetchChatSessions, Source } from "@/lib/api";
-
+import { uploadPdf, streamMessage, fetchChatHistory, fetchChatSessions, Source, fetchDocuments, deleteDocument, DocumentInfo , deleteChatSession} from "@/lib/api";
 
 interface Message {
   role: "user" | "assistant";
@@ -41,7 +43,6 @@ if (typeof window !== "undefined") {
 export default function ChatPage() {
   const { getToken, userId, isLoaded } = useAuth();
   
-  
   const [messages, setMessages] = useState<Message[]>([]);
   const [selectedPdfUrl, setSelectedPdfUrl] = useState<string | null>(null);
   const [selectedPdfPage, setSelectedPdfPage] = useState<number>(1);
@@ -50,11 +51,17 @@ export default function ChatPage() {
   const [isUploading, setIsUploading] = useState(false);
   const [hasDocument, setHasDocument] = useState(false);
   const [isDarkMode, setIsDarkMode] = useState(false);
+  const [confirmState, setConfirmState] = useState<{
+    isOpen: boolean;
+    title: string;
+    message: string;
+    onConfirm: () => void;
+  } | null>(null);
   
-  // New States for Sidebar and Sessions
   const [sessions, setSessions] = useState<Session[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string>("");
   const [isSidebarOpen, setIsSidebarOpen] = useState(true);
+  const [documents, setDocuments] = useState<DocumentInfo[]>([]);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -64,26 +71,31 @@ export default function ChatPage() {
   const isStreamCompleteRef = useRef(false);
   const typingTimeoutRef = useRef<NodeJS.Timeout | null>(null);
 
-  // 1. Load Sessions on Mount
+  // 1. Load Sessions & Documents on Mount
   useEffect(() => {
-    const loadSessions = async () => {
+    const initData = async () => {
       if (!isLoaded || !userId) return;
       try {
         const token = await getToken();
         if (!token) return;
+        
+        // Load sessions
         const data = await fetchChatSessions(token);
         setSessions(data);
-        
         if (data.length > 0) {
           setActiveSessionId(data[0].session_id);
         } else {
           startNewChat();
         }
+
+        // Load documents
+        const docs = await fetchDocuments(token);
+        setDocuments(docs);
       } catch (error) {
-        console.error("Failed to load sessions", error);
+        console.error("Failed to load initial data", error);
       }
     };
-    loadSessions();
+    initData();
   }, [isLoaded, userId]);
 
   // 2. Load History when Active Session Changes
@@ -94,7 +106,7 @@ export default function ChatPage() {
         setIsLoading(true);
         const token = await getToken();
         if (!token) return;
-        const history = await fetchChatHistory(activeSessionId, token); // Fixed Argument Order
+        const history = await fetchChatHistory(activeSessionId, token);
         setMessages(history);
         if (history.length > 0) setHasDocument(true);
       } catch (error) {
@@ -106,12 +118,75 @@ export default function ChatPage() {
     loadHistory();
   }, [activeSessionId, isLoaded]);
 
+  const loadDocuments = async () => {
+    if (!isLoaded || !userId) return;
+    try {
+      const token = await getToken();
+      if (!token) return;
+      const docs = await fetchDocuments(token);
+      setDocuments(docs);
+    } catch (error) {
+      console.error("Failed to load documents", error);
+    }
+  };
+
+  const handleDeleteDoc = async (e: React.MouseEvent, docId: number) => {
+    e.stopPropagation();
+     setConfirmState({
+      isOpen: true,
+      title: "Delete Document",
+      message: "Are you sure? This will permanently delete the PDF and the AI will forget it.",
+      onConfirm: async () => {
+        try {
+          const token = await getToken();
+          if (!token) return;
+          await deleteDocument(docId, token);
+          loadDocuments();
+          toast.success("Document deleted successfully");
+        } catch (error) {
+          toast.error("Failed to delete document");
+        }
+        setConfirmState(null);
+      }
+    });
+  };
+
   const startNewChat = () => {
     setActiveSessionId(crypto.randomUUID());
     setMessages([]);
     setHasDocument(false);
     setInput("");
   };
+
+
+
+
+    const handleDeleteSession = async (e: React.MouseEvent, sessionId: string) => {
+    e.stopPropagation();
+    
+    setConfirmState({
+      isOpen: true,
+      title: "Delete Chat",
+      message: "Are you sure you want to delete this chat permanently?",
+      onConfirm: async () => {
+        try {
+          const token = await getToken();
+          if (!token) return;
+          await deleteChatSession(sessionId, token);
+          
+          setSessions((prev) => prev.filter((s) => s.session_id !== sessionId));
+          if (activeSessionId === sessionId) {
+            startNewChat();
+          }
+          toast.success("Chat deleted successfully");
+        } catch (error) {
+          toast.error("Failed to delete chat session");
+        }
+        setConfirmState(null);
+      }
+    });
+  };
+
 
   const typeWriterEffect = () => {
     if (isTypingRef.current) return;
@@ -143,25 +218,46 @@ export default function ChatPage() {
   };
 
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
+    const files = e.target.files;
+    if (!files || files.length === 0) return;
 
     setIsUploading(true);
-    try {
-      const token = await getToken();
-      if (!token) throw new Error("Not authenticated");
-      await uploadPdf(file, token);
+    const token = await getToken();
+    
+    
+    if (!token) {
+      toast.error("Not authenticated");
+      setIsUploading(false);
+      return;
+    }
+
+    const uploadedFileNames: string[] = [];
+    
+    for (let i = 0; i < files.length; i++) {
+      const file = files[i];
+      try {
+        await uploadPdf(file, token);
+        uploadedFileNames.push(file.name);
+      } catch (error: any) {
+        toast.error(`Error uploading ${file.name}: ${error.message}`);
+      }
+    }
+
+    if (uploadedFileNames.length > 0) {
       setHasDocument(true);
+      const namesList = uploadedFileNames.map(name => `- **${name}**`).join("\n");
       setMessages((prev) => [
         ...prev,
-        { role: "assistant", content: `I have successfully processed **"${file.name}"**. You can now ask me questions.` },
+        { 
+          role: "assistant", 
+          content: `I have successfully processed the following document(s):\n\n${namesList}\n\nYou can now ask me questions.` 
+        },
       ]);
-    } catch (error: any) {
-      alert(error.message);
-    } finally {
-      setIsUploading(false);
-      if (fileInputRef.current) fileInputRef.current.value = "";
+      loadDocuments(); // Refresh sidebar list
     }
+
+    setIsUploading(false);
+    if (fileInputRef.current) fileInputRef.current.value = "";
   };
 
   const stopGeneration = () => {
@@ -195,7 +291,7 @@ export default function ChatPage() {
     
     await streamMessage(
       userMessage,
-      activeSessionId, // Passed Session ID correctly
+      activeSessionId,
       (chunk) => {
         bufferRef.current += chunk;
         typeWriterEffect();
@@ -229,7 +325,6 @@ export default function ChatPage() {
         isStreamCompleteRef.current = true;
         if (!isTypingRef.current && bufferRef.current.length === 0) setIsLoading(false);
         
-        // Refresh session list to show new chat title in sidebar
         const currentToken = await getToken();
         if (currentToken) {
           const updatedSessions = await fetchChatSessions(currentToken);
@@ -255,27 +350,83 @@ export default function ChatPage() {
           </Button>
         </div>
         
-        <div className="flex-1 overflow-y-auto px-2 space-y-1">
-          {sessions.map((s) => (
-            <button
-              key={s.session_id}
-              onClick={() => setActiveSessionId(s.session_id)}
-              className={`w-full text-left px-3 py-2.5 rounded-lg text-sm truncate transition-colors flex items-center ${
-                activeSessionId === s.session_id 
-                  ? "bg-slate-100 dark:bg-slate-800 text-slate-900 dark:text-white font-medium" 
-                  : "text-slate-600 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-slate-800/50"
-              }`}
-            >
-              <MessageSquare className="h-4 w-4 mr-2 shrink-0 opacity-70" />
-              {isSidebarOpen && <span className="truncate">{s.title || "New Chat"}</span>}
-            </button>
-          ))}
+        <div className="flex-1 overflow-y-auto px-2">
+          
+          {/* MY DOCUMENTS SECTION */}
+          <div className="mt-4 mb-6">
+            <h3 className="text-xs font-semibold text-slate-500 uppercase tracking-wider mb-2 px-2">
+              My Documents
+            </h3>
+            <div className="space-y-1">
+              {documents.length === 0 ? (
+                <p className="text-xs text-slate-400 px-2">No documents uploaded yet.</p>
+              ) : (
+                documents.map((doc) => (
+                  <div
+                    key={doc.id}
+                    className="group flex items-center justify-between px-2 py-1.5 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800/50 text-sm text-slate-700 dark:text-slate-300 transition-colors cursor-pointer"
+                    onClick={() => {
+                      setSelectedPdfUrl(doc.file_url);
+                      setSelectedPdfPage(1);
+                    }}
+                  >
+                    <div className="flex items-center gap-2 overflow-hidden">
+                      <FileText className="h-4 w-4 shrink-0 text-blue-500" />
+                      <span className="truncate">{doc.filename}</span>
+                    </div>
+                    <button
+                      onClick={(e) => handleDeleteDoc(e, doc.id)}
+                      className="opacity-0 group-hover:opacity-100 text-slate-400 hover:text-red-500 transition-all p-1"
+                      title="Delete Document"
+                    >
+                      <Trash2 className="h-4 w-4" />
+                    </button>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+
+                    {/* CHAT HISTORY SECTION */}
+          <div className="mt-4">
+            <h3 className="text-xs font-semibold text-slate-500 uppercase tracking-wider mb-2 px-2">
+              Chat History
+            </h3>
+            <div className="space-y-1">
+              {sessions.map((s) => (
+                <div
+                  key={s.session_id}
+                  className={`group flex items-center justify-between px-2 py-1.5 rounded-lg text-sm transition-colors ${
+                    activeSessionId === s.session_id 
+                      ? "bg-slate-100 dark:bg-slate-800 text-slate-900 dark:text-white font-medium" 
+                      : "text-slate-600 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-slate-800/50"
+                  }`}
+                >
+                  <button
+                    onClick={() => setActiveSessionId(s.session_id)}
+                    className="flex-1 text-left flex items-center overflow-hidden"
+                  >
+                    <MessageSquare className="h-4 w-4 mr-2 shrink-0 opacity-70" />
+                    <span className="truncate">{s.title || "New Chat"}</span>
+                  </button>
+                  
+                  <button
+                    onClick={(e) => handleDeleteSession(e, s.session_id)}
+                    className="opacity-0 group-hover:opacity-100 text-slate-400 hover:text-red-500 transition-all p-1"
+                    title="Delete Chat"
+                  >
+                    <Trash2 className="h-4 w-4" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+
         </div>
-      </div>
+      </div> {/* <-- FIX: SIDEBAR DIV YAHAN CLOSE HUA HAI */}
 
       {/* MAIN CHAT AREA */}
       <div className="flex-1 flex flex-col relative min-w-0">
-        {/* Header */}
         <header className="shrink-0 bg-white/70 dark:bg-slate-900/70 backdrop-blur-md border-b border-slate-200/60 dark:border-slate-800 px-4 md:px-6 py-4 flex items-center justify-between z-20 transition-colors duration-300">
           <div className="flex items-center gap-3">
             <Button variant="ghost" size="icon" onClick={() => setIsSidebarOpen(!isSidebarOpen)} className="md:hidden">
@@ -296,8 +447,7 @@ export default function ChatPage() {
             
             <UserButton appearance={{ elements: { avatarBox: "w-9 h-9 border border-slate-200 dark:border-slate-700 shadow-sm" } }} />
 
-            <input type="file" accept=".pdf" className="hidden" ref={fileInputRef} onChange={handleFileUpload} />
-            
+            <input type="file" accept=".pdf" multiple className="hidden" ref={fileInputRef} onChange={handleFileUpload} />
             
             <Button
               onClick={() => fileInputRef.current?.click()}
@@ -307,7 +457,7 @@ export default function ChatPage() {
               {isUploading ? (
                 <>
                   <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                  <span className="hidden sm:inline">Processing PDF...</span>
+                  <span className="hidden sm:inline">Processing...</span>
                 </>
               ) : (
                 <>
@@ -318,11 +468,9 @@ export default function ChatPage() {
                 </>
               )}
             </Button>
-
           </div>
         </header>
 
-        {/* Chat Area */}
         <div className="flex-1 overflow-y-auto z-10">
           <div className="max-w-3xl mx-auto px-4 py-8 space-y-8">
             {messages.length === 0 && (
@@ -357,7 +505,12 @@ export default function ChatPage() {
                       </div>
                     ) : (
                       <div className={`prose prose-sm sm:prose-base dark:prose-invert max-w-none ${msg.role === "user" ? "prose-invert" : ""}`}>
-                        <ReactMarkdown remarkPlugins={[remarkGfm]}>{msg.content}</ReactMarkdown>
+                        <ReactMarkdown 
+                            remarkPlugins={[remarkGfm, remarkMath]} 
+                            rehypePlugins={[rehypeKatex]}
+                          >
+                            {msg.content}
+                          </ReactMarkdown>
                       </div>
                     )}
                   </div>
@@ -368,14 +521,11 @@ export default function ChatPage() {
                         <button 
                           key={i} 
                           onClick={() => {
-                            // Debug log to check if URL exists
-                            console.log("Source clicked:", src); 
-                            
                             if (src.file_url) {
                               setSelectedPdfUrl(src.file_url);
                               setSelectedPdfPage(src.page + 1);
                             } else {
-                              alert("PDF URL is missing. Did you configure Supabase Storage in the backend?");
+                              toast.error("PDF URL is missing.");
                             }
                           }}
                           className={`text-xs font-medium px-2.5 py-1.5 rounded-md flex items-center border shadow-sm transition-colors ${
@@ -403,12 +553,9 @@ export default function ChatPage() {
           </div>
         </div>
 
-                {/* Input Area */}
         <div className="shrink-0 bg-[#fafafa] dark:bg-slate-950 pt-4 pb-6 px-4 border-t border-slate-200/50 dark:border-slate-800/50 z-20">
           <div className="max-w-3xl mx-auto relative">
             <form onSubmit={handleSendMessage} className="relative flex items-end gap-2 bg-white dark:bg-slate-900 rounded-2xl shadow-lg border border-slate-200/80 dark:border-slate-700 p-2 transition-all duration-300 focus-within:ring-2 focus-within:ring-blue-500/20">
-              
-              {/* NEW TEXTAREA  */}
               <textarea
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
@@ -416,7 +563,6 @@ export default function ChatPage() {
                   if (e.key === 'Enter' && !e.shiftKey) {
                     e.preventDefault();
                     if (input.trim() && hasDocument && !isLoading) {
-                      // Trigger form submit
                       const form = e.currentTarget.closest('form');
                       if (form) {
                         const submitEvent = new Event('submit', { cancelable: true, bubbles: true });
@@ -425,8 +571,8 @@ export default function ChatPage() {
                     }
                   }
                 }}
-                placeholder={hasDocument ? "Ask a question..." : "Please upload a PDF first..."}
-                disabled={!hasDocument || isLoading}
+                placeholder="Ask a question..."
+                disabled={isLoading}
                 rows={1}
                 className="w-full bg-transparent border-0 focus:ring-0 resize-none outline-none text-[15px] dark:text-slate-200 py-3 px-3 max-h-40 min-h-[44px] overflow-y-auto"
                 style={{ height: 'auto' }}
@@ -437,7 +583,7 @@ export default function ChatPage() {
                   <Square className="h-4 w-4 fill-current" />
                 </Button>
               ) : (
-                <Button type="submit" disabled={!hasDocument || !input.trim()} className="h-11 w-11 shrink-0 rounded-xl bg-blue-600 hover:bg-blue-700 text-white shadow-md mb-0.5">
+                <Button type="submit" disabled={!input.trim()} className="h-11 w-11 shrink-0 rounded-xl bg-blue-600 hover:bg-blue-700 text-white shadow-md mb-0.5">
                   <Send className="h-5 w-5 ml-0.5" />
                 </Button>
               )}
@@ -448,12 +594,13 @@ export default function ChatPage() {
           </div>
         </div>
       </div>
+
+      
+
       {/* PDF VIEWER MODAL */}
       {selectedPdfUrl && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 animate-in fade-in duration-200">
           <div className="bg-white dark:bg-slate-900 rounded-2xl w-full max-w-4xl h-[90vh] flex flex-col overflow-hidden shadow-2xl border border-slate-200 dark:border-slate-800">
-            
-            {/* Modal Header */}
             <div className="p-4 border-b flex justify-between items-center bg-slate-50 dark:bg-slate-800">
               <h3 className="font-semibold text-lg flex items-center gap-2 text-slate-800 dark:text-slate-100">
                 <FileText className="h-5 w-5 text-blue-500" />
@@ -466,8 +613,6 @@ export default function ChatPage() {
                 <X className="h-5 w-5" />
               </button>
             </div>
-
-            {/* PDF Render Area */}
             <div className="flex-1 overflow-auto bg-slate-200 dark:bg-slate-950 p-4 flex justify-center">
               <Document 
                 file={selectedPdfUrl} 
@@ -481,7 +626,37 @@ export default function ChatPage() {
                 />
               </Document>
             </div>
-            
+          </div>
+        </div>
+      )}
+
+      {/* CUSTOM CONFIRM MODAL */}
+      {confirmState && confirmState.isOpen && (
+        <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/50 backdrop-blur-sm p-4 animate-in fade-in duration-200">
+          <div className="bg-white dark:bg-slate-900 rounded-2xl shadow-2xl w-full max-w-md overflow-hidden border border-slate-200 dark:border-slate-800 animate-in zoom-in-95 duration-200">
+            <div className="p-6">
+              <h3 className="text-lg font-semibold text-slate-900 dark:text-white mb-2">
+                {confirmState.title}
+              </h3>
+              <p className="text-slate-500 dark:text-slate-400 text-sm">
+                {confirmState.message}
+              </p>
+            </div>
+            <div className="px-6 py-4 bg-slate-50 dark:bg-slate-800/50 border-t border-slate-200 dark:border-slate-800 flex justify-end gap-3">
+              <Button 
+                variant="outline" 
+                onClick={() => setConfirmState(null)}
+                className="dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700"
+              >
+                Cancel
+              </Button>
+              <Button 
+                onClick={confirmState.onConfirm}
+                className="bg-red-600 hover:bg-red-700 text-white"
+              >
+                Delete
+              </Button>
+            </div>
           </div>
         </div>
       )}

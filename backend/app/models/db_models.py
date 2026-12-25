@@ -12,3 +12,16 @@ class ChatMessage(Base):
     content = Column(Text)
     sources = Column(Text, nullable=True) # JSON string of sources
     created_at = Column(DateTime, default=datetime.utcnow)
+    
+    
+
+class Document(Base):
+    __tablename__ = "documents"
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(String, index=True)
+    filename = Column(String) 
+    file_url = Column(String) 
+    storage_path = Column(String, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
