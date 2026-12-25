@@ -328,84 +328,136 @@ def get_documents(
     for d in docs
     ]
 
+@app.get("/api/documents")
+def get_documents(
+    auth_data=Depends(require_auth),
+    db: Session = Depends(get_db)
+):
+    payload = auth_data.decoded
+    user_id = payload.get("sub")
+
+    if not user_id:
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid authentication token"
+        )
+
+    docs = (
+        db.query(db_models.Document)
+        .filter(db_models.Document.user_id == user_id)
+        .order_by(db_models.Document.created_at.desc())
+        .all()
+    )
+
+    return [
+        {
+            "id": d.id,
+            "filename": d.filename,
+            "file_url": (
+                signed_url(d.storage_path, 3600)
+                if d.storage_path else ""
+            )
+        }
+        for d in docs
+    ]
+
+
 @app.delete("/api/documents/{doc_id}")
 def delete_document(
     doc_id: int,
-    auth_data = Depends(require_auth),
+    auth_data=Depends(require_auth),
     db: Session = Depends(get_db)
 ):
-    token = auth_data.credentials
-    payload = jwt.decode(token, options={"verify_signature": False})
-    user_id = payload.get("sub", "unknown_user")
-    
+    payload = auth_data.decoded
+    user_id = payload.get("sub")
+
+    if not user_id:
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid authentication token"
+        )
+
+    # 1. Find document belonging to this user
     doc = db.query(db_models.Document).filter(
         db_models.Document.id == doc_id,
         db_models.Document.user_id == user_id
     ).first()
-    
+
     if not doc:
-        raise HTTPException(status_code=404, detail="Document not found")
-        
-    # 1. Delete from Qdrant (AI Memory) - Strict Check
+        raise HTTPException(
+            status_code=404,
+            detail="Document not found"
+        )
+
+    if not doc.storage_path:
+        raise HTTPException(
+            status_code=409,
+            detail="Document has no storage path. Cannot safely delete."
+        )
+
+    # 2. Delete from Qdrant
     try:
         client = get_qdrant_client()
         collection_name = get_collection_name(user_id)
-        
+
         client.delete(
             collection_name=collection_name,
-            points_selector=qdrant_models.Filter(
-                must=[
-                    qdrant_models.FieldCondition(
-                        key="metadata.storage_path",
-                        match=qdrant_models.MatchValue(value=doc.storage_path),
-                ]
-            )
+            points_selector=qdrant_models.FilterSelector(
+                filter=qdrant_models.Filter(
+                    must=[
+                        qdrant_models.FieldCondition(
+                            key="metadata.storage_path",
+                            match=qdrant_models.MatchValue(
+                                value=doc.storage_path
+                            ),
+                        )
+                    ]
+                )
+            ),
+            wait=True
         )
-        print(f"✅ Successfully deleted {doc.filename} from Qdrant.")
+
+        print(f"Successfully deleted {doc.filename} from Qdrant.")
+
     except Exception as e:
-        print(f"❌ Failed to delete from Qdrant: {e}")
+        print(f"Qdrant deletion failed: {e}")
+
         raise HTTPException(
             status_code=502,
-            detail="Delete failed"
+            detail="Could not delete document from vector database"
         ) from e
-    
 
-    # 2. Delete from Supabase Storage
-    if doc.storage_path:
-        try:
-            supabase.storage.from_("documents").remove([doc.storage_path])
-            print(f"✅ Successfully deleted {doc.filename} from Supabase Storage.")
-        except Exception as e:
-            print(f"❌ Failed to delete from Supabase Storage: {e}")
+    # 3. Delete from Supabase Storage
+    try:
+        supabase.storage.from_("documents").remove(
+            [doc.storage_path]
+        )
 
-    # 3. Delete from Postgres DB
-    db.delete(doc)
-    db.commit()
-    
-    return {"message": "Document deleted successfully"}
+        print(f"Successfully deleted {doc.filename} from Supabase.")
 
+    except Exception as e:
+        print(f"Supabase deletion failed: {e}")
 
+        raise HTTPException(
+            status_code=502,
+            detail="Could not delete document from storage"
+        ) from e
 
+    # 4. Delete from PostgreSQL
+    try:
+        db.delete(doc)
+        db.commit()
 
-@app.delete("/api/chat/sessions/{session_id}")
-def delete_chat_session(
-    session_id: str,
-    auth_data = Depends(require_auth),
-    db: Session = Depends(get_db)
-):
-    token = auth_data.credentials
-    payload = jwt.decode(token, options={"verify_signature": False})
-    user_id = payload.get("sub", "unknown_user")
+    except Exception as e:
+        db.rollback()
 
-    # Us specific chat ke saare messages delete karein
-    deleted_count = db.query(db_models.ChatMessage).filter(
-        db_models.ChatMessage.user_id == user_id,
-        db_models.ChatMessage.session_id == session_id
-    ).delete()
-    
-    db.commit()
+        print(f"Database deletion failed: {e}")
 
-    if deleted_count == 0:
-        raise HTTPException(status_code=404, detail="Chat session not found")
-        
-    return {"message": "Chat session deleted successfully"}
+        raise HTTPException(
+            status_code=500,
+            detail="Could not delete document record"
+        ) from e
+
+    return {
+        "message": "Document deleted successfully"
+    }
